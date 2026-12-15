@@ -11,6 +11,7 @@ import httpx
 from arq import Retry, cron, func
 from arq.connections import RedisSettings
 
+from app.auth.sessions import purge_expired_unscoped
 from app.core.config import get_settings
 from app.core.db import create_engine, create_sessionmaker
 from app.core.logging import configure_logging
@@ -67,9 +68,20 @@ async def requeue_stale_jobs(ctx: dict[str, Any]) -> None:
         log.warning("re-enqueued %d stale ingestion jobs", len(ids))
 
 
+async def purge_expired_sessions(ctx: dict[str, Any]) -> None:
+    deps: RunnerDeps = ctx["deps"]
+    async with deps.sessionmaker() as session:
+        count = await purge_expired_unscoped(session)
+    if count:
+        log.info("purged %d ended auth sessions", count)
+
+
 class WorkerSettings:
     functions: ClassVar = [func(run_ingestion_job, name=INGEST_TASK)]
-    cron_jobs: ClassVar = [cron(requeue_stale_jobs, minute=set(range(0, 60, 5)))]
+    cron_jobs: ClassVar = [
+        cron(requeue_stale_jobs, minute=set(range(0, 60, 5))),
+        cron(purge_expired_sessions, hour=3, minute=17),
+    ]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(settings.redis_url)

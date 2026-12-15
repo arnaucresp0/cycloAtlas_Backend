@@ -31,6 +31,7 @@ from app.ingestion.runner import RunnerDeps, run_job
 from app.main import create_app
 
 DB_URL = os.environ.get("TEST_DATABASE_URL")
+PASSWORD = "long-enough-pw"
 ROOT = Path(__file__).resolve().parents[2]
 
 pytestmark = pytest.mark.integration
@@ -69,6 +70,12 @@ def migrated_db() -> str:
 class FakeRedis:
     def __init__(self) -> None:
         self.enqueued: list[str] = []
+        self.counters: dict[str, int] = {}
+
+    async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+        """Rate-limiter script: INCR (TTL is irrelevant within one test)."""
+        self.counters[args[0]] = self.counters.get(args[0], 0) + 1
+        return self.counters[args[0]]
 
     async def enqueue_job(self, name: str, job_id: str, **_: Any) -> None:
         self.enqueued.append(job_id)
@@ -96,16 +103,24 @@ class Harness:
             for child in await run_job(self.deps, job_id):
                 self.redis.enqueued.append(str(child))
 
-    async def register_and_login(self, email: str | None = None) -> dict[str, str]:
+    async def register(self, email: str | None = None) -> str:
         email = email or f"{uuid.uuid4().hex[:10]}@example.com"
         r = await self.client.post(
-            "/api/v1/auth/register", json={"email": email, "password": "long-enough-pw"}
+            "/api/v1/auth/register", json={"email": email, "password": PASSWORD}
         )
         assert r.status_code == 201, r.text
+        return email
+
+    async def login(self, email: str, transport: str = "cookie") -> httpx.Response:
         r = await self.client.post(
-            "/api/v1/auth/login", json={"email": email, "password": "long-enough-pw"}
+            "/api/v1/auth/login",
+            json={"email": email, "password": PASSWORD, "refresh_token_transport": transport},
         )
         assert r.status_code == 200, r.text
+        return r
+
+    async def register_and_login(self, email: str | None = None) -> dict[str, str]:
+        r = await self.login(await self.register(email))
         return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 

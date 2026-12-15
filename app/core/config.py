@@ -33,7 +33,18 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr = SecretStr(_DEV_JWT_SECRET)
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "cycling-atlas"
-    access_token_ttl_minutes: int = 60
+    # Short-lived: it is sent on every request and cannot be revoked before it expires
+    # (except that its session is checked on each request, see app.api.deps).
+    access_token_ttl_minutes: int = 15
+    # A refresh token not used for this long expires (idle timeout)...
+    refresh_token_ttl_days: int = 14
+    # ...and a session ends this long after login whatever happens (absolute timeout).
+    session_max_age_days: int = 30
+    # Refresh-token cookie for browser clients (httpOnly: JavaScript can never read it).
+    refresh_cookie_name: str = "atlas_refresh"
+    cookie_secure: bool = True  # only sent over HTTPS (browsers also accept it on localhost)
+    cookie_samesite: Literal["strict", "lax", "none"] = "strict"
+    cookie_domain: str | None = None
     # Single-user now, public later: when False, only the very first account may register.
     registration_open: bool = False
 
@@ -67,12 +78,23 @@ class Settings(BaseSettings):
     stale_job_requeue_after_s: int = 1200
 
     @model_validator(mode="after")
-    def _require_real_secrets_outside_dev(self) -> "Settings":
+    def _validate_security(self) -> "Settings":
+        if "*" in self.cors_origins:
+            # Credentials (the refresh cookie) must never be shared with any origin.
+            raise ValueError("CORS_ORIGINS must list explicit origins, not '*'")
+        if self.cookie_samesite == "none" and not self.cookie_secure:
+            raise ValueError("COOKIE_SAMESITE=none requires COOKIE_SECURE=true")
         if self.environment in ("staging", "production"):
             secret = self.jwt_secret.get_secret_value()
             if secret == _DEV_JWT_SECRET or len(secret) < 32:
                 raise ValueError("JWT_SECRET must be set to a random value of 32+ chars")
+            if not self.cookie_secure:
+                raise ValueError("COOKIE_SECURE must be true outside local development")
         return self
+
+    @property
+    def is_deployed(self) -> bool:
+        return self.environment in ("staging", "production")
 
     @computed_field  # type: ignore[prop-decorator]
     @property

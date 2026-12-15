@@ -35,8 +35,11 @@ API=http://localhost:8000/api/v1
 # While REGISTRATION_OPEN=false, only the first account can be created.
 curl -s -X POST $API/auth/register -H 'content-type: application/json' \
   -d '{"email":"me@example.com","password":"a-long-password"}'
+# "body" transport returns the refresh token in JSON (handy for curl); browsers use the
+# default "cookie" transport. The access token lasts 15 minutes; POST /auth/refresh renews it.
 TOKEN=$(curl -s -X POST $API/auth/login -H 'content-type: application/json' \
-  -d '{"email":"me@example.com","password":"a-long-password"}' | jq -r .access_token)
+  -d '{"email":"me@example.com","password":"a-long-password","refresh_token_transport":"body"}' \
+  | jq -r .access_token)
 
 # Upload one or more GPX/FIT files (.gz is accepted too). Returns 202 + one job per file.
 curl -s -X POST $API/activities/uploads -H "Authorization: Bearer $TOKEN" \
@@ -103,7 +106,7 @@ app/
   core/                 config, db base, security (argon2, JWT, Fernet), pagination,
                         per-user scoping
   api/                  v1 router aggregation, shared dependencies, health
-  auth/                 register / login
+  auth/                 register, login, sessions, refresh-token rotation, logout
   users/                user model, /users/me
   activities/           Activity model, scoped repository, list + GeoJSON endpoints
   ingestion/
@@ -182,6 +185,45 @@ exists.
 - **Same route, different day:** this is a new ride, not a duplicate. It is stored and
   adds its distance. Coverage area is a union, so it doesn't grow.
 
+### Authentication
+
+- **Access token:** a JWT valid for 15 minutes, sent as `Authorization: Bearer`. It
+  carries the id of its login session (`sid`), and every request checks that the session
+  is still live. Logout therefore takes effect immediately, not when the token expires.
+- **Refresh token:** an opaque 256-bit random value. The database stores only its
+  SHA-256 hash. It is single-use: each `POST /auth/refresh` returns a new access token
+  *and* a new refresh token.
+- **Reuse detection:** presenting a refresh token that was already used means someone
+  holds a copy. The whole session is revoked, and both the attacker and the user must
+  log in again. Two refreshes racing with the same token count as reuse too. The frontend
+  must therefore run only one refresh at a time, for example one in-flight promise shared
+  across tabs.
+- **Timeouts:** a session ends after 14 days without a refresh, or 30 days after login
+  (`REFRESH_TOKEN_TTL_DAYS`, `SESSION_MAX_AGE_DAYS`).
+- **Where the refresh token lives:**
+  - Browsers (the default `cookie` transport) get an `httpOnly`, `Secure`,
+    `SameSite=Strict` cookie scoped to `/api/v1/auth`. JavaScript can't read it, so an
+    XSS bug can't steal it, and it's never sent to the rest of the API. Auth endpoints
+    also reject requests whose `Origin` header isn't in `CORS_ORIGINS` (CSRF defence).
+  - Native clients can ask for `refresh_token_transport: "body"` and keep the token in OS
+    secure storage.
+- **Endpoints:** `/auth/logout` (this device), `/auth/logout-all` (every device),
+  `GET /auth/sessions` and `DELETE /auth/sessions/{id}` (see your devices and log one out).
+- **Abuse limits:** login is limited per IP and per email, registration and refresh per
+  IP. Limits are fixed windows in Redis. If Redis is down, the limiter lets requests
+  through rather than locking everyone out.
+- **Hardening:**
+  - passwords are hashed with argon2, re-hashed on login when the parameters change, and
+    login timing doesn't reveal whether an email is registered;
+  - `alg=none` JWTs are rejected;
+  - auth responses send `Cache-Control: no-store`, and every response sends `nosniff`,
+    `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` (plus HSTS when deployed);
+  - outside local dev, the app refuses to start without a real `JWT_SECRET` and
+    `COOKIE_SECURE=true`, and `CORS_ORIGINS=*` is always refused;
+  - the worker purges ended sessions daily.
+- **Behind a reverse proxy:** client IPs come from `X-Forwarded-For` only if the proxy is
+  listed in uvicorn's `FORWARDED_ALLOW_IPS`. Set that to the proxy's address, never `*`.
+
 ### Multi-user scoping
 
 All reads and writes of user-owned tables go through `UserScopedRepository(session,
@@ -195,7 +237,7 @@ exist. Provider OAuth tokens are encrypted at rest with Fernet (`TOKEN_ENCRYPTIO
 ### API conventions
 
 - Everything is under `/api/v1`.
-- Auth is a bearer JWT (`POST /auth/login`).
+- Auth is a short-lived bearer JWT plus a rotating refresh token (see Authentication).
 - List endpoints use keyset pagination: `?limit=&cursor=` returns
   `{items, next_cursor}`. Cursors are opaque.
 - operationIds are `<tag>_<function>`, for example `activities_list_activities`, so
@@ -213,7 +255,9 @@ exist. Provider OAuth tokens are encrypted at rest with Fernet (`TOKEN_ENCRYPTIO
 - **Strava:** webhooks (`provider_activity` jobs, ready to use), calling `/deauthorize` on
   disconnect, and more care with the rate-limit budget for large backfills.
 - **Garmin:** implement the stub (see the module docstring for the plan).
-- **Auth before public launch:** refresh tokens, login rate limiting, email verification
-  and password reset.
+- **Auth before public launch:** email verification and password reset. Password change
+  must also call `revoke_all`. Signup currently reveals whether an email is registered
+  (409), which is acceptable while registration is closed. Consider CAPTCHA or
+  proof-of-work on signup once it opens.
 - **Uploads:** move `LocalBlobStore` to S3-compatible storage when the API and worker no
   longer share a disk.

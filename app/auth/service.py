@@ -3,7 +3,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.security import hash_password, verify_password
+from app.core.security import hash_password, password_needs_rehash, verify_password
 from app.users.models import User
 
 
@@ -49,4 +49,7 @@ async def authenticate(session: AsyncSession, *, email: str, password: str) -> U
     ok = verify_password(password, user.password_hash if user else None)
     if user is None or not ok or not user.is_active:
         return None
+    if password_needs_rehash(user.password_hash):  # transparently upgrade argon2 params
+        user.password_hash = hash_password(password)
+        await session.commit()
     return user

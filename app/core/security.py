@@ -1,6 +1,9 @@
-"""Password hashing, JWT issuing/verification and at-rest token encryption."""
+"""Password hashing, JWT issuing/verification, refresh tokens and at-rest encryption."""
 
+import hashlib
+import secrets
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -33,6 +36,11 @@ def verify_password(password: str, password_hash: str | None) -> bool:
         return False
 
 
+def password_needs_rehash(password_hash: str) -> bool:
+    """True when the hash uses outdated argon2 parameters (re-hash on next login)."""
+    return _hasher.check_needs_rehash(password_hash)
+
+
 def _encode(settings: Settings, claims: dict[str, Any], ttl: timedelta) -> str:
     now = datetime.now(UTC)
     payload = {"iss": settings.jwt_issuer, "iat": now, "exp": now + ttl, **claims}
@@ -57,20 +65,38 @@ def _decode(settings: Settings, token: str, expected_type: str) -> dict[str, Any
     return claims
 
 
-def create_access_token(settings: Settings, user_id: uuid.UUID) -> str:
+@dataclass(frozen=True, slots=True)
+class AccessClaims:
+    user_id: uuid.UUID
+    session_id: uuid.UUID
+
+
+def create_access_token(settings: Settings, user_id: uuid.UUID, session_id: uuid.UUID) -> str:
+    """Access JWT bound to a login session (`sid`), so revoking the session revokes it."""
     return _encode(
         settings,
-        {"sub": str(user_id), "typ": "access"},
+        {"sub": str(user_id), "sid": str(session_id), "typ": "access"},
         timedelta(minutes=settings.access_token_ttl_minutes),
     )
 
 
-def decode_access_token(settings: Settings, token: str) -> uuid.UUID:
+def decode_access_token(settings: Settings, token: str) -> AccessClaims:
     claims = _decode(settings, token, "access")
     try:
-        return uuid.UUID(claims["sub"])
-    except ValueError as exc:
-        raise InvalidTokenError("bad subject") from exc
+        return AccessClaims(uuid.UUID(claims["sub"]), uuid.UUID(claims["sid"]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise InvalidTokenError("bad subject or session") from exc
+
+
+def new_refresh_token() -> str:
+    """Opaque 256-bit random refresh token. Only its hash is ever stored."""
+    return secrets.token_urlsafe(32)
+
+
+def hash_refresh_token(token: str) -> str:
+    # A fast hash is enough: the input has 256 bits of entropy, so it cannot be brute-forced
+    # (unlike passwords, which need argon2).
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def create_oauth_state(settings: Settings, user_id: uuid.UUID, provider: str) -> str:
