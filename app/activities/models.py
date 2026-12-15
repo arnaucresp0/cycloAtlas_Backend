@@ -37,9 +37,3 @@ class Activity(UUIDPk, Timestamps, Base):
     geom: Mapped[WKBElement] = deferred(
         mapped_column(Geometry("LINESTRING", srid=4326, spatial_index=False), nullable=False)
     )
-
-    # Set when this row is the same physical ride as another, already-stored activity
-    # (e.g. imported from a second provider). Stats and geo compute skip such rows.
-    duplicate_of_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("activity.id", ondelete="SET NULL"), index=True
-    )

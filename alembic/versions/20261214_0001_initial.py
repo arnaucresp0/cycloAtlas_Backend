@@ -58,23 +58,17 @@ def upgrade() -> None:
             geoalchemy2.Geometry(geometry_type="LINESTRING", srid=4326, spatial_index=False),
             nullable=False,
         ),
-        sa.Column("duplicate_of_id", sa.Uuid(), nullable=True),
         *_timestamps(),
         sa.PrimaryKeyConstraint("id", name="pk_activity"),
         sa.ForeignKeyConstraint(
             ["user_id"], ["user_account.id"], ondelete="CASCADE",
             name="fk_activity_user_id_user_account",
         ),
-        sa.ForeignKeyConstraint(
-            ["duplicate_of_id"], ["activity.id"], ondelete="SET NULL",
-            name="fk_activity_duplicate_of_id_activity",
-        ),
         sa.UniqueConstraint(
             "user_id", "source", "external_id", name="uq_activity_user_id_source_external_id"
         ),
     )
     op.create_index("ix_activity_user_id", "activity", ["user_id"])
-    op.create_index("ix_activity_duplicate_of_id", "activity", ["duplicate_of_id"])
     op.create_index("ix_activity_user_start", "activity", ["user_id", "start_time", "id"])
     op.create_index("ix_activity_user_fingerprint", "activity", ["user_id", "fingerprint"])
     op.create_index("ix_activity_geom", "activity", ["geom"], postgresql_using="gist")
@@ -85,6 +79,7 @@ def upgrade() -> None:
         sa.Column("user_id", sa.Uuid(), nullable=False),
         sa.Column("kind", sa.String(32), nullable=False),
         sa.Column("source", sa.String(32), nullable=False),
+        sa.Column("external_id", sa.String(128), nullable=True),
         sa.Column("status", sa.String(16), nullable=False),
         sa.Column("outcome", sa.String(32), nullable=True),
         sa.Column("payload", postgresql.JSONB(), nullable=False),
@@ -110,6 +105,11 @@ def upgrade() -> None:
         "ix_ingestion_job_user_created", "ingestion_job", ["user_id", "created_at", "id"]
     )
     op.create_index("ix_ingestion_job_status_created", "ingestion_job", ["status", "created_at"])
+    op.create_index(
+        "ix_ingestion_job_user_source_external",
+        "ingestion_job",
+        ["user_id", "source", "external_id"],
+    )
 
     op.create_table(
         "provider_connection",

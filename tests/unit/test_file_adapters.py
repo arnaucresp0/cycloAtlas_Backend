@@ -120,6 +120,15 @@ async def test_file_upload_source_reads_blob(tmp_path) -> None:  # type: ignore[
         )
 
 
+async def test_blob_store_delete_is_idempotent(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    store = LocalBlobStore(tmp_path)
+    await store.put("uploads/u/k", b"data")
+    await store.delete("uploads/u/k")
+    await store.delete("uploads/u/k")  # already gone: no error
+    with pytest.raises(FileNotFoundError):
+        await store.get("uploads/u/k")
+
+
 async def test_blob_store_rejects_path_traversal(tmp_path) -> None:  # type: ignore[no-untyped-def]
     with pytest.raises(ValueError, match="escapes"):
         await LocalBlobStore(tmp_path).put("../evil", b"x")

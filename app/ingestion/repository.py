@@ -8,18 +8,25 @@ from app.core.db import utcnow
 from app.core.pagination import PageParams
 from app.core.scoping import UserScopedRepository
 from app.ingestion.domain import ActivityRef, Source
-from app.ingestion.models import IngestionJob, JobKind, JobStatus
+from app.ingestion.models import IngestionJob, JobKind, JobOutcome, JobStatus
 
 
 class IngestionJobRepository(UserScopedRepository[IngestionJob]):
     model = IngestionJob
 
-    def create(self, kind: JobKind, source: Source, payload: dict[str, object]) -> IngestionJob:
+    def create(
+        self,
+        kind: JobKind,
+        source: Source,
+        payload: dict[str, object],
+        external_id: str | None = None,
+    ) -> IngestionJob:
         job = IngestionJob(
             id=uuid.uuid4(),
             user_id=self.user_id,
             kind=kind.value,
             source=source.value,
+            external_id=external_id,
             status=JobStatus.QUEUED.value,
             payload=payload,
             attempts=0,
@@ -27,7 +34,23 @@ class IngestionJobRepository(UserScopedRepository[IngestionJob]):
         return self.add(job)
 
     def create_for_ref(self, kind: JobKind, ref: ActivityRef) -> IngestionJob:
-        return self.create(kind, ref.source, ref.model_dump(mode="json"))
+        return self.create(kind, ref.source, ref.model_dump(mode="json"), ref.external_id)
+
+    async def find_dropped_duplicate(self, source: str, external_id: str) -> uuid.UUID | None:
+        """If this provider object was already dropped as a duplicate, the id of the
+        activity it duplicates (None if that activity has since been deleted)."""
+        stmt = (
+            self.select(IngestionJob.activity_id)
+            .where(
+                IngestionJob.source == source,
+                IngestionJob.external_id == external_id,
+                IngestionJob.outcome == JobOutcome.DUPLICATE.value,
+                IngestionJob.activity_id.is_not(None),
+            )
+            .limit(1)
+        )
+        found: uuid.UUID | None = (await self.session.execute(stmt)).scalar_one_or_none()
+        return found
 
     async def list_page(self, page: PageParams) -> list[IngestionJob]:
         stmt = self.select().order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())

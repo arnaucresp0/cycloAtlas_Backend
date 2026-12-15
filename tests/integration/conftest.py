@@ -78,10 +78,16 @@ class FakeRedis:
 
 
 class Harness:
-    def __init__(self, client: httpx.AsyncClient, deps: RunnerDeps, redis: FakeRedis) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, deps: RunnerDeps, redis: FakeRedis, upload_dir: Path
+    ) -> None:
         self.client = client
         self.deps = deps
         self.redis = redis
+        self.upload_dir = upload_dir
+
+    def stored_upload_files(self) -> list[Path]:
+        return [p for p in self.upload_dir.rglob("*") if p.is_file()]
 
     async def drain_queue(self) -> None:
         """Run every enqueued job (and the jobs they enqueue) like the worker would."""
@@ -129,5 +135,6 @@ async def harness(migrated_db: str, tmp_path: Path) -> AsyncIterator[Harness]:
         app.dependency_overrides[get_settings] = lambda: settings
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            yield Harness(client, RunnerDeps(sessionmaker=maker, sources=sources), redis)
+            deps = RunnerDeps(sessionmaker=maker, sources=sources)
+            yield Harness(client, deps, redis, tmp_path)
     await engine.dispose()

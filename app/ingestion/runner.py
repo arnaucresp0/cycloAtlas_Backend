@@ -6,6 +6,9 @@ tests. Error policy:
 - `IngestionError`       -> failed (permanent; retrying will not help)
 - `TransientSourceError` -> back to queued and `RetryLater` raised, until MAX_ATTEMPTS
 - anything else          -> failed with a generic message; logged with traceback
+
+For uploads, the stored file is deleted when it does not become an activity (duplicate,
+skipped or invalid). It is kept after an internal crash so the file can be re-processed.
 """
 
 import logging
@@ -62,6 +65,7 @@ async def run_job(deps: RunnerDeps, job_id: uuid.UUID) -> list[uuid.UUID]:
         user_id, kind, attempts = job.user_id, JobKind(job.kind), job.attempts
         source, payload = Source(job.source), dict(job.payload)
         children: list[uuid.UUID] = []
+        discard_upload = False
         try:
             if kind is JobKind.PROVIDER_SYNC:
                 result, children = await _sync(deps, session, user_id, source, payload)
@@ -69,19 +73,25 @@ async def run_job(deps: RunnerDeps, job_id: uuid.UUID) -> list[uuid.UUID]:
             else:
                 ref = ActivityRef.model_validate(payload)
                 adapter = deps.sources.for_user(ref.source, session, user_id)
-                res = await ingest_one(adapter, ref, ActivityRepository(session, user_id))
-                values = {
-                    "outcome": res.outcome,
-                    "activity_id": res.activity_id,
-                    "result": {"duplicate_of": str(res.duplicate_of) if res.duplicate_of else None},
-                }
+                res = await ingest_one(
+                    adapter,
+                    ref,
+                    ActivityRepository(session, user_id),
+                    IngestionJobRepository(session, user_id),
+                )
+                values = {"outcome": res.outcome, "activity_id": res.activity_id}
+                if res.outcome is JobOutcome.DUPLICATE:
+                    values["result"] = {"duplicate_of": str(res.activity_id)}
+                    discard_upload = True
             # Commits the activity / child jobs and the job status in one transaction.
             await _finish(session, job_id, JobStatus.SUCCEEDED, keep_work=True, **values)
         except UnsupportedActivity as exc:
+            discard_upload = True
             await _finish(
                 session, job_id, JobStatus.SUCCEEDED, outcome=JobOutcome.SKIPPED, error=str(exc)
             )
         except IngestionError as exc:
+            discard_upload = True
             await _finish(session, job_id, JobStatus.FAILED, error=str(exc))
         except NotImplementedError as exc:
             await _finish(session, job_id, JobStatus.FAILED, error=str(exc))
@@ -99,7 +109,20 @@ async def run_job(deps: RunnerDeps, job_id: uuid.UUID) -> list[uuid.UUID]:
         except Exception:
             log.exception("ingestion job %s crashed", job_id)
             await _finish(session, job_id, JobStatus.FAILED, error="internal error")
-        return children
+
+    if discard_upload and kind is JobKind.FILE_UPLOAD:
+        await _discard_upload(deps, payload)
+    return children
+
+
+async def _discard_upload(deps: RunnerDeps, payload: dict[str, Any]) -> None:
+    key = (payload.get("hints") or {}).get("blob_key")
+    if not isinstance(key, str):
+        return
+    try:
+        await deps.sources.blobs.delete(key)
+    except OSError:  # best effort: an orphaned file is harmless
+        log.warning("could not delete upload %s", key, exc_info=True)
 
 
 async def _finish(
@@ -136,12 +159,15 @@ async def _sync(
     jobs = IngestionJobRepository(session, user_id)
 
     after = datetime.fromisoformat(payload["after"]) if payload.get("after") else None
-    found = already = 0
+    found = already = duplicates = 0
     children: list[uuid.UUID] = []
     async for ref in adapter.list_recent(after=after, limit=int(payload.get("limit", 30))):
         found += 1
         if await activities.find_by_external(ref.source.value, ref.external_id):
             already += 1
+            continue
+        if await jobs.find_dropped_duplicate(ref.source.value, ref.external_id):
+            duplicates += 1
             continue
         children.append(jobs.create_for_ref(JobKind.PROVIDER_ACTIVITY, ref).id)
 
@@ -151,6 +177,7 @@ async def _sync(
     result = {
         "found": found,
         "already_imported": already,
+        "known_duplicates": duplicates,
         "queued": len(children),
         "job_ids": [str(c) for c in children],
     }

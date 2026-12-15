@@ -174,8 +174,13 @@ exists.
   This gives a fast indexed exact match. Rounding cannot catch values on either side of a
   rounding boundary, so candidates in a ±3 minute window are also compared with
   tolerances: start time ±2 min, distance ±3% or ±300 m, endpoints within 250 m. A match
-  is still stored, with `duplicate_of_id` set, to keep provenance and make re-syncs fast.
-  Stats and geo compute must filter on `duplicate_of_id IS NULL`.
+  is **dropped**: nothing is stored, and the job ends with outcome `duplicate` and
+  `activity_id` pointing at the ride that was kept. The job also records the provider's
+  `external_id`, so a later sync skips that object without calling the provider again.
+  Uploaded files that don't become an activity (duplicate, skipped or invalid) are
+  deleted.
+- **Same route, different day:** this is a new ride, not a duplicate. It is stored and
+  adds its distance. Coverage area is a union, so it doesn't grow.
 
 ### Multi-user scoping
 

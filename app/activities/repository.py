@@ -47,7 +47,7 @@ class ActivityRepository(UserScopedRepository[Activity]):
     async def duplicate_candidates(
         self, sig: RideSignature
     ) -> list[tuple[uuid.UUID, RideSignature]]:
-        """Canonical (non-duplicate) activities that could be the same ride as `sig`."""
+        """Stored activities that could be the same ride as `sig`."""
         window = START_TIME_TOLERANCE + timedelta(minutes=1)
         stmt = self.select(
             Activity.id,
@@ -58,7 +58,6 @@ class ActivityRepository(UserScopedRepository[Activity]):
             func.ST_X(func.ST_EndPoint(Activity.geom)),
             func.ST_Y(func.ST_EndPoint(Activity.geom)),
         ).where(
-            Activity.duplicate_of_id.is_(None),
             or_(
                 Activity.fingerprint == sig.fingerprint(),
                 Activity.start_time.between(sig.start_time - window, sig.start_time + window),
@@ -68,7 +67,7 @@ class ActivityRepository(UserScopedRepository[Activity]):
         return [(r[0], RideSignature(r[1], r[2], (r[3], r[4]), (r[5], r[6]))) for r in rows]
 
     async def add_canonical(
-        self, activity: CanonicalActivity, fingerprint: str, duplicate_of: uuid.UUID | None
+        self, activity: CanonicalActivity, fingerprint: str
     ) -> uuid.UUID | None:
         """Insert; returns None if (source, external_id) already exists (concurrent import)."""
         row = Activity(
@@ -82,7 +81,6 @@ class ActivityRepository(UserScopedRepository[Activity]):
             elapsed_time_s=activity.elapsed_time_s,
             distance_m=activity.distance_m,
             geom=to_ewkt(activity.coordinates),
-            duplicate_of_id=duplicate_of,
         )
         try:
             async with self.session.begin_nested():

@@ -62,13 +62,15 @@ async def test_reupload_and_cross_format_duplicate(harness: Harness) -> None:
     again = await c.get(f"/api/v1/ingestion-jobs/{r.json()['jobs'][0]['id']}", headers=auth)
     assert again.json()["outcome"] == "already_imported"
 
-    # Same ride as FIT (different bytes, different external_id) -> flagged duplicate.
+    # Same ride as FIT (different bytes, different external_id) -> dropped, file deleted.
     fit = ("files", ("a.fit", fit_bytes(total_distance_m=None), "application/octet-stream"))
     r = await c.post("/api/v1/activities/uploads", headers=auth, files=[fit])
     await harness.drain_queue()
     dup = (await c.get(f"/api/v1/ingestion-jobs/{r.json()['jobs'][0]['id']}", headers=auth)).json()
     assert dup["outcome"] == "duplicate", dup
-    assert dup["result"]["duplicate_of"] is not None
+    assert dup["result"]["duplicate_of"] == dup["activity_id"]
+    assert len((await c.get("/api/v1/activities", headers=auth)).json()["items"]) == 1
+    assert len(harness.stored_upload_files()) == 1  # only the kept GPX
 
 
 async def test_users_cannot_see_each_others_data(harness: Harness) -> None:
@@ -137,3 +139,4 @@ async def test_bad_file_fails_job_cleanly(harness: Harness) -> None:
     job = (await c.get(f"/api/v1/ingestion-jobs/{r.json()['jobs'][0]['id']}", headers=auth)).json()
     assert job["status"] == "failed"
     assert "unrecognized" in job["error"]
+    assert harness.stored_upload_files() == []  # invalid file is not kept

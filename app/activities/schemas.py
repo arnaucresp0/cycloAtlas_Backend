@@ -18,9 +18,6 @@ class ActivitySummary(BaseModel):
     start_time: datetime
     elapsed_time_s: int | None
     distance_m: float
-    duplicate_of_id: uuid.UUID | None = Field(
-        description="Set when this is the same ride as another activity (from another source)."
-    )
     created_at: datetime
 
 

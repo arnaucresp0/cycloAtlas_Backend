@@ -1,4 +1,4 @@
-"""The source-agnostic pipeline: normalize -> dedup -> store, with an in-memory store."""
+"""The source-agnostic pipeline: normalize -> dedup -> store, with in-memory storage."""
 
 import uuid
 from dataclasses import dataclass, field
@@ -11,7 +11,7 @@ from app.ingestion.adapters.garmin.source import GarminSource
 from app.ingestion.dedup import RideSignature
 from app.ingestion.domain import ActivityRef, CanonicalActivity, Source, UnsupportedActivity
 from app.ingestion.models import JobOutcome
-from app.ingestion.pipeline import ingest_one
+from app.ingestion.pipeline import IngestResult, ingest_one
 from tests.fixtures.builders import LOOP, START
 
 
@@ -19,12 +19,14 @@ from tests.fixtures.builders import LOOP, START
 class Stored:
     activity: CanonicalActivity
     fingerprint: str
-    duplicate_of: uuid.UUID | None
 
 
 @dataclass
-class MemoryStore:
+class Memory:
+    """Implements both ActivityStore (activities) and DuplicateLedger (job history)."""
+
     rows: dict[uuid.UUID, Stored] = field(default_factory=dict)
+    dropped: dict[tuple[str, str], uuid.UUID] = field(default_factory=dict)
     race_on_insert: bool = False
 
     async def find_by_external(self, source: str, external_id: str) -> uuid.UUID | None:
@@ -36,22 +38,29 @@ class MemoryStore:
     async def duplicate_candidates(
         self, sig: RideSignature
     ) -> list[tuple[uuid.UUID, RideSignature]]:
-        return [
-            (k, RideSignature.of(r.activity))
-            for k, r in self.rows.items()
-            if r.duplicate_of is None
-        ]
+        return [(k, RideSignature.of(r.activity)) for k, r in self.rows.items()]
 
     async def add_canonical(
-        self, activity: CanonicalActivity, fingerprint: str, duplicate_of: uuid.UUID | None
+        self, activity: CanonicalActivity, fingerprint: str
     ) -> uuid.UUID | None:
         if self.race_on_insert:  # someone else inserted the same object meanwhile
             self.race_on_insert = False
-            self.rows[uuid.uuid4()] = Stored(activity, fingerprint, None)
+            self.rows[uuid.uuid4()] = Stored(activity, fingerprint)
             return None
         key = uuid.uuid4()
-        self.rows[key] = Stored(activity, fingerprint, duplicate_of)
+        self.rows[key] = Stored(activity, fingerprint)
         return key
+
+    async def find_dropped_duplicate(self, source: str, external_id: str) -> uuid.UUID | None:
+        return self.dropped.get((source, external_id))
+
+
+async def ingest(src: ActivitySource, ref: ActivityRef, mem: Memory) -> IngestResult:
+    """Like the runner: run the pipeline, then record a dropped duplicate in the job."""
+    res = await ingest_one(src, ref, mem, mem)
+    if res.outcome is JobOutcome.DUPLICATE and res.activity_id is not None:
+        mem.dropped[(ref.source.value, ref.external_id)] = res.activity_id
+    return res
 
 
 class StaticSource(ActivitySource):
@@ -83,63 +92,91 @@ def _ref(source: Source, external_id: str) -> ActivityRef:
 
 
 async def test_new_activity_is_created() -> None:
-    store = MemoryStore()
+    mem = Memory()
     act = _activity(Source.UPLOAD, "sha1")
-    res = await ingest_one(StaticSource(Source.UPLOAD, act), _ref(Source.UPLOAD, "sha1"), store)
+    res = await ingest(StaticSource(Source.UPLOAD, act), _ref(Source.UPLOAD, "sha1"), mem)
     assert res.outcome is JobOutcome.CREATED
-    stored = store.rows[res.activity_id]  # type: ignore[index]
+    stored = mem.rows[res.activity_id]  # type: ignore[index]
     assert stored.activity == act
     assert stored.fingerprint == RideSignature.of(act).fingerprint()
-    assert stored.duplicate_of is None
 
 
 async def test_same_source_object_is_not_fetched_twice() -> None:
-    store = MemoryStore()
+    mem = Memory()
     src = StaticSource(Source.STRAVA, _activity(Source.STRAVA, "1"))
-    first = await ingest_one(src, _ref(Source.STRAVA, "1"), store)
-    second = await ingest_one(src, _ref(Source.STRAVA, "1"), store)
+    first = await ingest(src, _ref(Source.STRAVA, "1"), mem)
+    second = await ingest(src, _ref(Source.STRAVA, "1"), mem)
     assert second.outcome is JobOutcome.ALREADY_IMPORTED
     assert second.activity_id == first.activity_id
     assert src.fetches == 1
-    assert len(store.rows) == 1
+    assert len(mem.rows) == 1
 
 
-async def test_same_ride_from_second_source_is_flagged_duplicate() -> None:
-    store = MemoryStore()
-    up = await ingest_one(
+async def test_same_ride_from_second_source_is_dropped() -> None:
+    mem = Memory()
+    up = await ingest(
         StaticSource(Source.UPLOAD, _activity(Source.UPLOAD, "sha")),
         _ref(Source.UPLOAD, "sha"),
-        store,
+        mem,
     )
     strava_copy = _activity(
         Source.STRAVA, "999", start_time=START + timedelta(seconds=3), distance_m=4960.0
     )
-    res = await ingest_one(
-        StaticSource(Source.STRAVA, strava_copy), _ref(Source.STRAVA, "999"), store
-    )
+    res = await ingest(StaticSource(Source.STRAVA, strava_copy), _ref(Source.STRAVA, "999"), mem)
     assert res.outcome is JobOutcome.DUPLICATE
-    assert res.duplicate_of == up.activity_id
-    # Stored (provenance + re-sync short-circuit) but excluded from stats via duplicate_of.
-    assert store.rows[res.activity_id].duplicate_of == up.activity_id  # type: ignore[index]
+    assert res.activity_id == up.activity_id  # points at the ride that was kept
+    assert len(mem.rows) == 1  # nothing stored for the copy
+
+
+async def test_dropped_duplicate_is_not_fetched_again_on_resync() -> None:
+    mem = Memory()
+    await ingest(
+        StaticSource(Source.UPLOAD, _activity(Source.UPLOAD, "sha")),
+        _ref(Source.UPLOAD, "sha"),
+        mem,
+    )
+    strava = StaticSource(Source.STRAVA, _activity(Source.STRAVA, "999"))
+    await ingest(strava, _ref(Source.STRAVA, "999"), mem)
+    again = await ingest(strava, _ref(Source.STRAVA, "999"), mem)
+    assert again.outcome is JobOutcome.DUPLICATE
+    assert strava.fetches == 1
+    assert len(mem.rows) == 1
+
+
+async def test_same_route_ridden_again_later_is_stored() -> None:
+    """Repeating a route is a new ride: it counts its km (the area union is unchanged)."""
+    mem = Memory()
+    await ingest(
+        StaticSource(Source.UPLOAD, _activity(Source.UPLOAD, "monday")),
+        _ref(Source.UPLOAD, "monday"),
+        mem,
+    )
+    next_week = _activity(Source.UPLOAD, "next-monday", start_time=START + timedelta(days=7))
+    res = await ingest(
+        StaticSource(Source.UPLOAD, next_week), _ref(Source.UPLOAD, "next-monday"), mem
+    )
+    assert res.outcome is JobOutcome.CREATED
+    assert len(mem.rows) == 2
+    assert sum(r.activity.distance_m for r in mem.rows.values()) == pytest.approx(10_000.0)
 
 
 async def test_unsupported_activity_propagates_and_stores_nothing() -> None:
-    store = MemoryStore()
+    mem = Memory()
     with pytest.raises(UnsupportedActivity):
-        await ingest_one(
+        await ingest(
             StaticSource(Source.STRAVA, UnsupportedActivity("indoor")),
             _ref(Source.STRAVA, "1"),
-            store,
+            mem,
         )
-    assert store.rows == {}
+    assert mem.rows == {}
 
 
 async def test_concurrent_insert_race_resolves_to_already_imported() -> None:
-    store = MemoryStore(race_on_insert=True)
-    res = await ingest_one(
+    mem = Memory(race_on_insert=True)
+    res = await ingest(
         StaticSource(Source.UPLOAD, _activity(Source.UPLOAD, "sha")),
         _ref(Source.UPLOAD, "sha"),
-        store,
+        mem,
     )
     assert res.outcome is JobOutcome.ALREADY_IMPORTED
     assert res.activity_id is not None
@@ -150,4 +187,4 @@ async def test_garmin_stub_implements_the_interface_but_is_not_implemented() -> 
     assert isinstance(src, ActivitySource)
     assert src.source is Source.GARMIN
     with pytest.raises(NotImplementedError):
-        await ingest_one(src, _ref(Source.GARMIN, "g1"), MemoryStore())
+        await ingest(src, _ref(Source.GARMIN, "g1"), Memory())

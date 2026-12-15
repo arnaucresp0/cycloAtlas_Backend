@@ -14,6 +14,7 @@ class IngestionJobRead(BaseModel):
     id: uuid.UUID
     kind: JobKind
     source: str
+    external_id: str | None
     status: JobStatus
     outcome: JobOutcome | None
     activity_id: uuid.UUID | None

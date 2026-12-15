@@ -1,8 +1,10 @@
 """Storage for raw uploaded files, shared by the API (writer) and the worker (reader).
 
-Originals are kept after import so activities can be re-processed later (e.g. when the
-canonical model gains fields). Local disk now; an S3-compatible implementation can be
-swapped in behind the same interface when the app goes public.
+Originals of stored activities are kept so they can be re-processed later (e.g. when the
+canonical model gains fields). Files that do not become an activity (duplicates,
+out-of-scope or invalid files) are deleted by the worker. Local disk now; an
+S3-compatible implementation can be swapped in behind the same interface when the app
+goes public.
 """
 
 import asyncio
@@ -14,6 +16,7 @@ from typing import Protocol
 class BlobStore(Protocol):
     async def put(self, key: str, data: bytes) -> None: ...
     async def get(self, key: str) -> bytes: ...
+    async def delete(self, key: str) -> None: ...
 
 
 class LocalBlobStore:
@@ -39,6 +42,9 @@ class LocalBlobStore:
 
     async def get(self, key: str) -> bytes:
         return await asyncio.to_thread(self._path(key).read_bytes)
+
+    async def delete(self, key: str) -> None:
+        await asyncio.to_thread(self._path(key).unlink, missing_ok=True)
 
 
 def sha256_hex(data: bytes) -> str:
