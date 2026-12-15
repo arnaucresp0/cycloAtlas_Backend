@@ -4,18 +4,20 @@ from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
+from app.auth.service import MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH
+
 RefreshTransport = Literal["cookie", "body"]
 
 
 class RegisterRequest(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=10, max_length=256)
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
     display_name: str | None = Field(default=None, max_length=100)
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str = Field(max_length=256)
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
     refresh_token_transport: RefreshTransport = Field(
         default="cookie",
         description=(

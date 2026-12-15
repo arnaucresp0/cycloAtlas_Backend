@@ -14,6 +14,10 @@ a setting (`REGISTRATION_OPEN=false`), not a different code path.
 cp .env.example .env
 # Set JWT_SECRET and TOKEN_ENCRYPTION_KEY (generation commands are in the file).
 docker compose up --build
+
+# In another terminal: create your account. Public registration is closed by default,
+# so accounts are created from the server; the command asks for the password twice.
+docker compose run --rm api python -m app.cli create-user --email me@example.com
 ```
 
 | Service    | What it does                                                   |
@@ -32,9 +36,6 @@ docker compose up --build
 ```bash
 API=http://localhost:8000/api/v1
 
-# While REGISTRATION_OPEN=false, only the first account can be created.
-curl -s -X POST $API/auth/register -H 'content-type: application/json' \
-  -d '{"email":"me@example.com","password":"a-long-password"}'
 # "body" transport returns the refresh token in JSON (handy for curl); browsers use the
 # default "cookie" transport. The access token lasts 15 minutes; POST /auth/refresh renews it.
 TOKEN=$(curl -s -X POST $API/auth/login -H 'content-type: application/json' \
@@ -75,6 +76,7 @@ Run only the infrastructure in Docker and the Python processes on the host:
 docker compose up -d postgis redis
 uv sync                                  # Python 3.12; creates .venv
 uv run alembic upgrade head
+uv run python -m app.cli create-user --email me@example.com
 uv run uvicorn app.main:app --reload     # terminal 1
 uv run arq app.worker.WorkerSettings     # terminal 2
 ```
@@ -101,6 +103,7 @@ a PostGIS service container.
 ```
 app/
   main.py               app factory, lifespan (engine, redis pool, http client)
+  cli.py                operator commands: create-user, reset-password
   worker.py             arq WorkerSettings: run_ingestion_job + stale-job sweeper cron
   models.py             imports every ORM model (Alembic's target metadata)
   core/                 config, db base, security (argon2, JWT, Fernet), pagination,
@@ -221,6 +224,14 @@ exists.
   - outside local dev, the app refuses to start without a real `JWT_SECRET` and
     `COOKIE_SECURE=true`, and `CORS_ORIGINS=*` is always refused;
   - the worker purges ended sessions daily.
+- **Accounts:** `POST /auth/register` answers 403 unless `REGISTRATION_OPEN=true`, even
+  on an empty database. A freshly deployed server therefore has no window in which a
+  stranger could register first and claim the owner account. Accounts are created on the
+  server with `python -m app.cli create-user --email ...`. `python -m app.cli
+  reset-password --email ...` sets a new password and signs the user out everywhere.
+  This is the recovery path until password-reset emails exist. Both commands prompt for
+  the password, or read it from stdin with `--password-stdin`. They never accept it as
+  an argument, so it can't leak into shell history or the process list.
 - **Behind a reverse proxy:** client IPs come from `X-Forwarded-For` only if the proxy is
   listed in uvicorn's `FORWARDED_ALLOW_IPS`. Set that to the proxy's address, never `*`.
 
